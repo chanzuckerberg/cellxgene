@@ -104,7 +104,7 @@ class AppConfig(object):
         server = self.server_config.create_mapping(self.server_config.default_config)
         dataset = self.dataset_config.create_mapping(self.dataset_config.default_config)
         external = self.external_config.create_mapping(self.external_config.default_config)
-        config = dict(server={}, dataset={})
+        config = {}
         for attrname in server.keys():
             config["server__" + attrname] = getattr(self.server_config, attrname)
         for attrname in dataset.keys():
