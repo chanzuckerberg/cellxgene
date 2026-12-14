@@ -1,4 +1,5 @@
 import base64
+import csv
 import os
 import re
 import threading
@@ -103,11 +104,11 @@ class AnnotationsLocalFile(Annotations):
             fname = self._get_celllabels_filename(data_adaptor)
             self._backup(fname)
             locator = DataLocator(fname)
-            with locator.open("w") as f:
+            with locator.open("w", newline="") as f:
                 if not df.empty:
                     if header is not None:
                         f.write(header)
-                    df.to_csv(f)
+                    df.to_csv(f, quoting=csv.QUOTE_NONNUMERIC, float_format=str)
 
             # update the cache
             self.last_label_fname = fname

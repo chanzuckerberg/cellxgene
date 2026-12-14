@@ -1,12 +1,15 @@
 import json
 import shutil
+import tempfile
 import unittest
 from os import path, listdir
+from unittest.mock import Mock
 
 import numpy as np
 import pandas as pd
 
 import test.decode_fbs as decode_fbs
+from server.common.annotations.local_file_csv import AnnotationsLocalFile
 from server.common.rest import annotations_put_fbs_helper, schema_get_helper
 from server.data_common.matrix_loader import MatrixDataType
 from test.unit import data_with_tmp_annotations, make_fbs
@@ -166,3 +169,114 @@ class WritableAnnotationTest(unittest.TestCase):
             all_col_schema["cat_F_PASS"],
             {"name": "cat_F_PASS", "type": "int32", "writable": True},
         )
+
+
+class LabelsCsvReloadTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = path.join(directory.name, "labels.csv")
+
+    def _annotations(self):
+        return AnnotationsLocalFile({"user-annotations": True}, None, self.path, None)
+
+    def _mock_adaptor(self, location="sample.h5ad"):
+        adaptor = Mock()
+        adaptor.get_last_mod_time.return_value = None
+        adaptor.get_location.return_value = location
+        return adaptor
+
+    def test_cold_reload_preserves_hash_in_ids_columns_and_labels(self):
+        for location, index_name in (
+            ("sample.h5ad", "index"),
+            ("sample.h5ad", "# cell id"),
+            ('a,"b.h5ad', "index"),
+        ):
+            with self.subTest(location=location, index_name=index_name):
+                adaptor = self._mock_adaptor(location=location)
+                expected = pd.DataFrame(
+                    {
+                        "quoted_first": pd.Categorical(
+                            ["a,b", 'x"y#z', "line1\n#line2", '"#"'],
+                        ),
+                        "group#2": pd.Categorical(
+                            ["T cell #1", "#", "T cell\r#1", "plain"],
+                        ),
+                        "#col": pd.Categorical(["A", "B#2", "C", "#D"]),
+                    },
+                    index=pd.CategoricalIndex(
+                        ["plain", "#first", "cell#2", "Sample#BARCODE-1"],
+                        name=index_name,
+                    ),
+                )
+                self._annotations().write_labels(expected, adaptor)
+
+                reloaded = self._annotations().read_labels(adaptor)
+                self.assertEqual(len(reloaded), len(expected))
+                pd.testing.assert_frame_equal(
+                    reloaded,
+                    expected,
+                    check_categorical=False,
+                )
+
+                # Published annotation guide recipe should also round-trip "#".
+                user_df = pd.read_csv(
+                    self.path,
+                    index_col=0,
+                    header=0,
+                    dtype="category",
+                    comment="#",
+                )
+                self.assertEqual(list(user_df.index), list(expected.index))
+                self.assertEqual(user_df.index.name, expected.index.name)
+                self.assertEqual(list(user_df.columns), list(expected.columns))
+                for col in expected.columns:
+                    self.assertEqual(list(user_df[col]), list(expected[col]))
+
+                # A subsequent save after cold reload must remain lossless.
+                self._annotations().write_labels(reloaded, adaptor)
+                reloaded_again = self._annotations().read_labels(adaptor)
+                pd.testing.assert_frame_equal(
+                    reloaded_again,
+                    expected,
+                    check_categorical=False,
+                )
+
+    def test_float32_obs_names_and_comment_lines_preserved(self):
+        adaptor = self._mock_adaptor()
+        df = pd.DataFrame(
+            {
+                "group#2": pd.Categorical(["T cell #1", "#label"]),
+                "count": np.array([1, 2], dtype=np.int32),
+            },
+            index=pd.Index(np.array([0.1, 1.2], dtype=np.float32), name="f32_obs"),
+        )
+        self._annotations().write_labels(df, adaptor)
+
+        # Insert an extra "#" comment line between the generated header and CSV header.
+        with open(self.path, encoding="utf-8", newline="") as f:
+            lines = f.readlines()
+        lines.insert(2, "# user note\n")
+        with open(self.path, "w", encoding="utf-8", newline="") as f:
+            f.writelines(lines)
+
+        reloaded = self._annotations().read_labels(adaptor)
+        self.assertEqual(list(reloaded.index), ["0.1", "1.2"])
+        self.assertEqual(list(reloaded["group#2"]), ["T cell #1", "#label"])
+        self.assertEqual(list(reloaded["count"]), ["1", "2"])
+
+        # Joining the published recipe back to string adata.obs.index must match.
+        adata_obs = pd.DataFrame(index=pd.Index(["0.1", "1.2"], name="f32_obs"))
+        user_df = pd.read_csv(
+            self.path,
+            index_col=0,
+            header=0,
+            dtype="category",
+            comment="#",
+        )
+        joined = adata_obs.join(user_df)
+        self.assertEqual(list(joined["group#2"]), ["T cell #1", "#label"])
+
+        # Default pandas read_csv (without dtype="category") still infers integer dtype.
+        inferred_df = pd.read_csv(self.path, index_col=0, header=0, comment="#")
+        self.assertTrue(np.issubdtype(inferred_df["count"].dtype, np.integer))
